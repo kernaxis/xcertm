@@ -2,11 +2,13 @@ package dsm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/kernaxis/xcertm/internal/state"
@@ -29,6 +31,25 @@ func executable(path string) (bool, error) {
 	return true, nil
 }
 
+const scriptTimeout = 30 * time.Second
+
+// scriptFailure describes a failed callback by exit status, signal or timeout
+// and duration. The script's output is deliberately not part of it.
+func scriptFailure(path string, err, contextErr error, elapsed time.Duration) error {
+	elapsed = elapsed.Round(time.Millisecond)
+	if errors.Is(contextErr, context.DeadlineExceeded) {
+		return fmt.Errorf("DSM reload script %s timed out after %s and was killed", path, scriptTimeout)
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return fmt.Errorf("DSM reload script %s was terminated by signal %s after %s", path, status.Signal(), elapsed)
+		}
+		return fmt.Errorf("DSM reload script %s failed with exit status %d after %s", path, exitErr.ExitCode(), elapsed)
+	}
+	return fmt.Errorf("DSM reload script %s could not be run: %w", path, err)
+}
+
 func (t *target) Activate(ctx context.Context, key string) error {
 	callerContext := ctx
 	if err := t.checkCreationOwner(); err != nil {
@@ -42,16 +63,17 @@ func (t *target) Activate(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, scriptTimeout)
 	defer cancel()
 	run := func(path string, args ...string) error {
 		// No shell interpolation or replay of arbitrary user hooks. Script output
 		// is not collected or logged because it may contain sensitive material.
+		started := time.Now()
 		if err := exec.CommandContext(ctx, path, args...).Run(); err != nil {
 			if callerContext.Err() != nil {
 				return callerContext.Err()
 			}
-			return &state.ActivationError{Err: fmt.Errorf("DSM reload script %s: %w", path, err), Attempted: true}
+			return &state.ActivationError{Err: scriptFailure(path, err, ctx.Err(), time.Since(started)), Attempted: true}
 		}
 		return nil
 	}

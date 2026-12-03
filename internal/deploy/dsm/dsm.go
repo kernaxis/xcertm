@@ -207,7 +207,7 @@ func (t *target) Validate(j *state.Journal) error {
 		return err
 	}
 	if j.Target != id {
-		return errors.New("DSM target differs from configured ID")
+		return fmt.Errorf("DSM certificate entry %q recorded by the pending operation differs from the configured entry %q", j.Target, id)
 	}
 	info, err := t.readInfo()
 	if err != nil {
@@ -215,10 +215,13 @@ func (t *target) Validate(j *state.Journal) error {
 	}
 	entry, ok := info[j.Target]
 	if !ok {
-		return errors.New("recorded DSM target is absent from INFO")
+		return fmt.Errorf("DSM certificate entry %q recorded by the pending operation is absent from %s", j.Target, filepath.Join(t.archive, "INFO"))
 	}
-	if len(j.Groups) != 1+len(entry.Services) || len(j.Files) != 4*len(j.Groups) {
-		return errors.New("invalid DSM deployment groups")
+	if len(j.Groups) == 0 || len(j.Files) != 4*len(j.Groups) {
+		return fmt.Errorf("invalid DSM deployment journal: %d files for %d groups (expected 4 per group)", len(j.Files), len(j.Groups))
+	}
+	if err := checkAssignments(j, entry); err != nil {
+		return err
 	}
 	guardCount := 1
 	if t.config.UseDefault {
@@ -228,7 +231,7 @@ func (t *target) Validate(j *state.Journal) error {
 			return err
 		}
 		if id != j.Target {
-			return errors.New("DSM default changed during deployment")
+			return fmt.Errorf("DSM default certificate changed during deployment: now %q, recorded %q", id, j.Target)
 		}
 	}
 	if len(j.Guards) != guardCount || j.Guards[0].Path != filepath.Join(t.archive, "INFO") {
@@ -254,18 +257,18 @@ func (t *target) Validate(j *state.Journal) error {
 			name, reload = serviceKey(s), serviceKey(s)
 		}
 		if group.Name != name || group.Reload != reload || len(group.Files) != 4 {
-			return errors.New("invalid DSM service group")
+			return fmt.Errorf("invalid DSM deployment group %d: recorded name %q, reload %q, %d files; expected name %q, reload %q, 4 files", groupIndex, group.Name, group.Reload, len(group.Files), name, reload)
 		}
 		for i, fileName := range []string{"privkey.pem", "cert.pem", "chain.pem", "fullchain.pem"} {
 			index := groupIndex*4 + i
 			if group.Files[i] != index || j.Files[index].Path != filepath.Join(dir, fileName) {
-				return errors.New("invalid DSM file path")
+				return fmt.Errorf("invalid DSM file path for %s: recorded %q, expected %q", name, j.Files[index].Path, filepath.Join(dir, fileName))
 			}
 			if i != 2 && !j.Files[index].After.Exists {
-				return errors.New("missing DSM certificate material")
+				return fmt.Errorf("missing DSM certificate material: %s", j.Files[index].Path)
 			}
 			if i == 0 && j.Files[index].After.Mode&0137 != 0 {
-				return errors.New("unsafe DSM private key permissions")
+				return fmt.Errorf("unsafe DSM private key permissions: %s has mode %04o (owner execute, group write or execute, and any access by others are refused)", j.Files[index].Path, j.Files[index].After.Mode)
 			}
 		}
 	}

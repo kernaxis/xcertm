@@ -182,6 +182,20 @@ instead of being discarded; run the forced command again after recovery if
 you still need a fresh publication. `renew --force`, in contrast, requests a new
 certificate generation.
 
+When deployed files changed after a completed deployment, the error lists each
+file and what differs, then the possible action:
+
+```text
+deployed files changed since the last completed deployment
+  /usr/syno/etc/certificate/_archive/ABC123/privkey.pem: mode 0400 (recorded 0600); content identical
+  /usr/syno/etc/certificate/_archive/ABC123/cert.pem: content differs
+  action: if this change is expected, `xcertm deploy --force` republishes the stored generation; ...
+```
+
+Identify the other writer before forcing: DSM, another tool, or another
+destination configured on the same files would overwrite the republished
+certificate again.
+
 To check for renewal every day, schedule this command as root with **DSM Task
 Scheduler** or **cron**, replacing the paths with your actual locations:
 
@@ -234,7 +248,11 @@ configuration:
 sudo xcertm deploy --config ./xcertm.yaml --certificate web
 ```
 
-XCertM keeps the same certificate and retries only unfinished callbacks. Do not
+XCertM keeps the same certificate and retries only unfinished callbacks. If the
+services assigned to the DSM certificate entry changed in the meantime (added,
+removed or reordered), recovery stops and lists the difference; restore the
+recorded assignments before retrying. `deploy --force` cannot bypass an
+unfinished operation. Do not
 delete the saved state or request another certificate to resolve a service
 reload error. See [deployment and recovery](architecture/deployment.md#dsm-target)
 for callback selection, remaining limitations and journal compatibility.
