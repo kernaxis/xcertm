@@ -403,7 +403,12 @@ func (a *Service) publish(ctx context.Context, s *store.Store, d store.Deploymen
 	case "filesystem":
 		session, err = filesystem.Open(a.Root, filesystem.Config{DestinationID: d.ID, Directory: d.Destination.Directory, KeyFile: d.Destination.KeyFile, CertificateFile: d.Destination.CertificateFile})
 	case "dsm":
-		session, err = dsm.Open(a.Root, dsm.Config{DestinationID: d.ID, CertificateID: d.Destination.CertificateID, UseDefault: d.Destination.Default, Root: a.options.DSMRoot, Progress: a.options.Progress})
+		var progress func(string)
+		if a.options.Progress != nil {
+			// Several destinations share one certificate's progress stream.
+			progress = func(message string) { a.options.Progress(fmt.Sprintf("destination %q: %s", d.ID, message)) }
+		}
+		session, err = dsm.Open(a.Root, dsm.Config{DestinationID: d.ID, CertificateID: d.Destination.CertificateID, UseDefault: d.Destination.Default, Root: a.options.DSMRoot, Progress: progress})
 	default:
 		return expected, errors.New("unsupported recorded destination")
 	}

@@ -173,8 +173,9 @@ remains `unavailable`, rather than being mistaken for an intentional absence.
 
 Programs are invoked directly without shell interpolation, with a 30-second
 context timeout per service. Raw script output is discarded because it can
-contain sensitive data. Script path, service identity and execution errors are
-reported. Arbitrary user hooks are not supported.
+contain sensitive data. A failure reports the script path, the service identity,
+the exit status, terminating signal or 30-second timeout, and the elapsed time.
+Arbitrary user hooks are not supported.
 
 An execution error or unavailable callback leaves that service pending and does
 not block callbacks for the other services. The command still exits nonzero.
@@ -247,6 +248,13 @@ preflights all files and staged blobs. Every destination must match its recorded
 old or new contents and UID/GID/mode; a checkpointed group must remain new.
 Directory device/inode/owner/mode changes and changes to guarded DSM configuration
 stop recovery. Checks are repeated between file writes and before activation.
+A drift error lists every affected file or directory with the attributes that
+differ from the record (content, mode, UID, GID, or a replaced directory) and the
+action the recovery model permits. Contents are compared by SHA-256 digest; the
+digests are not reported. For a pending DSM operation, a change to the services
+assigned to its entry is reported as added, removed or reordered services, with
+the first differing position. Recovery compares these assignments in order, so
+a reordering alone stops it.
 Recovery moves forward toward the pinned generation; there is no automatic
 rollback. A complete receipt is retained to detect later drift before another
 deployment. Completed DSM configuration snapshots do not prevent starting a new

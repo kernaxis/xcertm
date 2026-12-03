@@ -368,14 +368,21 @@ func (s *Store) Boundary(name string) error {
 }
 
 func checkDirectories(j *Journal) error {
+	drift := &DriftError{Summary: "deployment directories changed since the operation was prepared", Hint: hintPendingDrift}
+	if j.Completed() {
+		drift.Hint = hintCompletedDrift
+	}
 	for _, before := range j.Directories {
 		now, err := InspectDirectory(before.Path)
 		if err != nil {
 			return err
 		}
 		if now != before {
-			return fmt.Errorf("deployment directory replaced: %s", before.Path)
+			drift.Files = append(drift.Files, FileDrift{before.Path, describeDirectory(before, now)})
 		}
+	}
+	if len(drift.Files) > 0 {
+		return drift
 	}
 	return nil
 }
@@ -414,13 +421,17 @@ func checkGuards(j *Journal) error {
 			return err
 		}
 		if now != guard.Before {
-			return fmt.Errorf("external change to deployment configuration: %s", guard.Path)
+			if guard.JSONKey != "" {
+				return fmt.Errorf("configuration entry %q in %s changed since the operation was prepared (assignments, description or metadata)\n  action: %s", guard.JSONKey, guard.Path, hintGuardDrift)
+			}
+			return fmt.Errorf("configuration file %s changed since the operation was prepared: %s\n  action: %s", guard.Path, strings.Join(DescribeChanges(guard.Before, now), "; "), hintGuardDrift)
 		}
 	}
 	return nil
 }
 
 func checkPublishedFiles(j *Journal) error {
+	drift := &DriftError{Summary: "published deployment files changed before service activation", Hint: hintPendingDrift}
 	for _, group := range j.Groups {
 		if !group.Published && !group.Done {
 			continue
@@ -432,9 +443,12 @@ func checkPublishedFiles(j *Journal) error {
 				return err
 			}
 			if now != file.After {
-				return fmt.Errorf("published deployment file changed: %s", file.Path)
+				drift.Files = append(drift.Files, FileDrift{file.Path, DescribeChanges(file.After, now)})
 			}
 		}
+	}
+	if len(drift.Files) > 0 {
+		return drift
 	}
 	return nil
 }
@@ -458,14 +472,20 @@ func (s *Store) CheckCompleted(j *Journal) error {
 	if err := checkDirectories(j); err != nil {
 		return err
 	}
+	drift := &DriftError{Summary: "deployed files changed since the last completed deployment", Hint: hintCompletedDrift}
 	for _, file := range j.Files {
 		now, err := Inspect(file.Path)
 		if err != nil {
 			return err
 		}
 		if now != file.After {
-			return fmt.Errorf("completed deployment file changed: %s", file.Path)
+			drift.Files = append(drift.Files, FileDrift{file.Path, DescribeChanges(file.After, now)})
 		}
+	}
+	if len(drift.Files) > 0 {
+		return drift
+	}
+	for _, file := range j.Files {
 		if file.After.Exists {
 			if err := SyncFile(file.Path); err != nil {
 				return err
@@ -514,16 +534,17 @@ func (s *Store) Replay() error {
 		}
 	}
 	// Check every destination and every staged blob before the first write.
+	external := &DriftError{Summary: "deployment files match neither their recorded previous nor target state", Hint: hintPendingDrift}
+	published := &DriftError{Summary: "files already published by the pending operation changed afterwards", Hint: hintPendingDrift}
 	for i, file := range j.Files {
 		now, err := Inspect(file.Path)
 		if err != nil {
 			return err
 		}
 		if now != file.Before && now != file.After {
-			return fmt.Errorf("external change to deployment file: %s", file.Path)
-		}
-		if completed[i] && now != file.After {
-			return fmt.Errorf("completed deployment file changed: %s", file.Path)
+			external.Files = append(external.Files, FileDrift{file.Path, DescribeChanges(file.After, now)})
+		} else if completed[i] && now != file.After {
+			published.Files = append(published.Files, FileDrift{file.Path, DescribeChanges(file.After, now)})
 		}
 		if file.After.Exists {
 			blob, err := ReadPrivate(filepath.Join(s.Dir, j.Stage, fmt.Sprintf("file-%d", i)))
@@ -534,6 +555,16 @@ func (s *Store) Replay() error {
 				return fmt.Errorf("damaged staged file %d", i)
 			}
 		}
+	}
+	var preflight error
+	if len(external.Files) > 0 {
+		preflight = external
+	}
+	if len(published.Files) > 0 {
+		preflight = errors.Join(preflight, published)
+	}
+	if preflight != nil {
+		return preflight
 	}
 	if j.Version < 3 {
 		// Upgrade sequential journals before checkpointing independent results.
@@ -587,7 +618,7 @@ func (s *Store) Replay() error {
 				return err
 			}
 			if now != file.Before && now != file.After {
-				return fmt.Errorf("deployment conflict: %s", file.Path)
+				return &DriftError{Summary: "deployment file changed while the operation was publishing", Files: []FileDrift{{file.Path, DescribeChanges(file.After, now)}}, Hint: hintPendingDrift}
 			}
 			if now != file.After || j.ForcePublish && file.After.Exists {
 				if file.After.Exists {
