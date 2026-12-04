@@ -302,3 +302,42 @@ func TestFilesystemInterruptedPublicationIsNotDrift(t *testing.T) {
 	deployOK(t, s, "op3", g3)
 	checkPublished(t, dir, g3, true)
 }
+
+// Two interrupted publications in a row: content written by the first must
+// still be recognized after the second replaces the pending digests.
+func TestFilesystemSuccessiveInterruptionsAreNotDrift(t *testing.T) {
+	root, dir := privateTempDir(t), t.TempDir()
+	s, err := filesystem.Open(root, filesystem.Config{DestinationID: "web", Directory: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	deployOK(t, s, "op-a", generation(t, "a", false))
+	interrupt := func(op, id, point string) {
+		t.Helper()
+		s.After = func(at string) error {
+			if at == point {
+				return errors.New("interrupted")
+			}
+			return nil
+		}
+		if _, err := s.Deploy(context.Background(), op, generation(t, id, false)); err == nil || err.Error() != "interrupted" {
+			t.Fatalf("boundary %s not reached: %v", point, err)
+		}
+		s.After = nil
+	}
+	interrupt("op-b", "b", "file-1")
+	gc := generation(t, "c", false)
+	s.After = func(at string) error {
+		if at == "file-0" {
+			return errors.New("interrupted")
+		}
+		return nil
+	}
+	if _, err := s.Deploy(context.Background(), "op-c", gc); err == nil || err.Error() != "interrupted" {
+		t.Fatalf("boundary not reached: %v", err)
+	}
+	s.After = nil
+	deployOK(t, s, "op-c", gc)
+	checkPublished(t, dir, gc, true)
+}

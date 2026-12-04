@@ -324,7 +324,15 @@ func (s *Session) deploy(ctx context.Context, operationID string, generation dom
 		}
 		for _, batch := range files {
 			for _, f := range batch {
-				if f.write && !f.Remove {
+				if !f.write {
+					continue
+				}
+				// Preflight accepted the current content: record it, so that a
+				// pending digest replaced below is not later taken for drift.
+				if f.before.Exists {
+					checkpoint.Files[f.Path] = f.before.Hash
+				}
+				if !f.Remove {
 					checkpoint.Pending[f.Path] = f.hash
 				}
 			}
