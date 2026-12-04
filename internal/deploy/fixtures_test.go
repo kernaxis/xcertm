@@ -10,7 +10,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -94,39 +93,30 @@ func read(t *testing.T, path string) []byte {
 	return data
 }
 
-func journalDir(root, id string) string {
+func stateDir(root, id string) string {
 	return filepath.Join(root, "deployments", state.Digest([]byte(id)))
 }
 
-func journal(t *testing.T, root, id string) *state.Journal {
+func receipt(t *testing.T, root, id string) *state.Receipt {
 	t.Helper()
-	s := state.Store{Dir: journalDir(root, id)}
-	j, err := s.Load()
+	r, err := state.ReceiptStore{Dir: stateDir(root, id)}.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if j == nil {
-		t.Fatal("expected durable journal")
+	if r == nil {
+		t.Fatal("expected a deployment receipt")
 	}
-	return j
+	return r
 }
 
-func writeLegacyJournal(t *testing.T, l dsmLayout, j *state.Journal, version int) {
+// writeLegacyJournal stands in for a journal of the earlier write-ahead model.
+// Its contents are deliberately not a valid journal: they must never be read.
+func writeLegacyJournal(t *testing.T, root, id string) {
 	t.Helper()
-	j.Version = version
-	for i := range j.Guards {
-		j.Guards[i].JSONKey = ""
-		snapshot, err := state.Inspect(j.Guards[i].Path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		j.Guards[i].Before = snapshot
-	}
-	data, err := json.Marshal(j)
-	if err != nil {
-		t.Fatal(err)
-	}
-	write(t, filepath.Join(journalDir(l.state, l.config.DestinationID), "current.json"), data, 0600)
+	mkdir(t, filepath.Join(root, "deployments"))
+	dir := stateDir(root, id)
+	mkdir(t, dir)
+	write(t, filepath.Join(dir, "current.json"), []byte(`{"version":3,"stage":"operation-legacy"}`), 0600)
 }
 
 func checkPublished(t *testing.T, dir string, g domain.Generation, fullchain bool) {

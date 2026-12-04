@@ -61,27 +61,3 @@ func DescribeChanges(recorded, actual Snapshot) []string {
 	}
 	return changes
 }
-
-func describeDirectory(recorded, actual Directory) []string {
-	if actual.Device != recorded.Device || actual.Inode != recorded.Inode {
-		return []string{"directory was replaced (different device or inode)"}
-	}
-	var changes []string
-	if actual.Mode != recorded.Mode {
-		changes = append(changes, fmt.Sprintf("mode %04o (recorded %04o)", actual.Mode, recorded.Mode))
-	}
-	if actual.UID != recorded.UID {
-		changes = append(changes, fmt.Sprintf("owner uid %d (recorded %d)", actual.UID, recorded.UID))
-	}
-	if actual.GID != recorded.GID {
-		changes = append(changes, fmt.Sprintf("group gid %d (recorded %d)", actual.GID, recorded.GID))
-	}
-	return changes
-}
-
-// Hints describe what the current recovery model actually permits.
-const (
-	hintCompletedDrift = "if this change is expected, `xcertm deploy --force` republishes the stored generation; otherwise identify the other writer first (DSM, another tool or another destination sharing these files)"
-	hintPendingDrift   = "a pending operation cannot be forced past an external change; stop the other writer and restore the recorded contents and metadata, then rerun"
-	hintGuardDrift     = "a pending operation cannot be forced past a configuration change; restore the recorded configuration, then rerun"
-)

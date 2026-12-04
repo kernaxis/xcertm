@@ -25,7 +25,7 @@ func automaticDSM(t *testing.T) dsmLayout {
 	return l
 }
 func entryMapping(l dsmLayout) string {
-	return filepath.Join(journalDir(l.state, l.config.DestinationID), "dsm-entry.json")
+	return filepath.Join(stateDir(l.state, l.config.DestinationID), "dsm-entry.json")
 }
 func recordedEntryID(t *testing.T, l dsmLayout) string {
 	t.Helper()
@@ -111,7 +111,7 @@ func TestDSMAutomaticEntryIsDedicatedAndReused(t *testing.T) {
 }
 
 func TestDSMAutomaticEntryRecoversEveryCreationBoundary(t *testing.T) {
-	for _, point := range []string{"dsm-create-claimed", "dsm-directory-reserved", "dsm-entry-prepared", "dsm-info-published", "dsm-entry-registered", "dsm-entry-ready", "prepared", "file-0", "file-3", "group-archive"} {
+	for _, point := range []string{"dsm-create-claimed", "dsm-directory-reserved", "dsm-entry-prepared", "dsm-info-published", "dsm-entry-registered", "dsm-entry-ready", "prepared", "file-0", "file-3", "published"} {
 		t.Run(point, func(t *testing.T) {
 			l := automaticDSM(t)
 			s, err := dsm.Open(l.state, l.config)

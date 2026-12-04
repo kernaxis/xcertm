@@ -20,7 +20,7 @@ There is no database, daemon, plugin loader, DI framework, or empty future packa
 | `internal/deploy` | Sessions, target contract, PEM rendering; uses `domain` and `state`, without ACME or DNS dependencies. |
 | `internal/deploy/filesystem`, `internal/deploy/dsm` | Concrete local plans, metadata checks, DSM activation; use deployment/state/domain capabilities. |
 | `internal/store` | Versioned accounts, generations, issuance progress, deployment requests and inventory; uses typed requests/domain/DNS publication data and `state`. No CLI, network, or concrete adapter dependencies. |
-| `internal/state` | Atomic file writes, synchronization, locks, snapshots and journal replay; semantic validation and activation use callbacks, with no concrete adapter dependency. |
+| `internal/state` | Atomic file writes, synchronization, locks, snapshots and the deployment receipt, with no concrete adapter dependency. |
 
 ```mermaid
 flowchart TD
@@ -35,7 +35,7 @@ flowchart TD
     Deploy --> Targets[Filesystem / DSM]
     App --> Store[Lifecycle store]
     ACME --> Store
-    Store --> State[File primitives and journals]
+    Store --> State[File primitives and receipts]
     Deploy --> State
 ```
 
@@ -44,7 +44,7 @@ exist for provider operations, propagation resolution, and deployment targets;
 there is no interface per package. The ACME protocol is not reimplemented.
 Only DSM uses optional target initialization to register a dedicated entry under
 the shared locks before read-only planning; its ID and index recovery remain
-inside the adapter. File publication/replay stays in the common coordinator.
+inside the adapter. Convergent file publication stays in the common coordinator.
 DSM activation prefers package-declared TLS reloaders and retains a legacy
 callback fallback when no TLS profile is declared. Publication and per-service
 callback outcomes are distinct; an activation error does not prevent independent
@@ -63,18 +63,18 @@ compatible with MIT distribution, with the required notice retained.
 - Provenance is explicit (`acme` plus order URL for issuance), without requiring
   all possible sources to be ACME. Imports remain outside the MVP.
 - Destination IDs are stable and distinct from their type/location. A destination
-  belongs to one managed certificate in a store. Interrupted deployments retain
-  their original generation and target parameters despite new configuration.
+  belongs to one managed certificate in a store. Interrupted deployments keep
+  their target parameters until completed, and converge to the latest generation.
 - One generation can reach several destinations with different results. No
   transaction spans destinations, and deployment failure never automatically
   triggers another issuance.
 - Renewal logs its validity/threshold decision. Verified up-to-date deployments
-  are skipped; `deploy --force` explicitly republishes stored material. Recovery
-  precedes renewal evaluation and never discards pending generation material.
+  are skipped; `deploy --force` explicitly republishes stored material.
+  Unfinished deployments do not hold back renewal.
 - Generation storage precedes cleanup and deployment. An interrupted operation
   is identified and reconciled; a failed HTTP response does not prove no effect.
-- Keys, generations, failed issuance records, and deployment stages are retained.
-  No garbage collection removes material still needed for recovery.
+- Keys, generations and failed issuance records are retained. Deployment keeps
+  no copy of key material; stages left by earlier versions are not pruned.
 
 ## Validation and trust
 
@@ -126,10 +126,11 @@ If the *new-order* response is lost before its URL is saved, retry may create an
 additional unfinalized order; it does not deliberately finalize two certificates.
 Terminal failed orders are archived after safe DNS cleanup.
 
-Local deployment uses per-destination journals and resource locks. Atomic rename
-applies to one file at a time, so readers can observe a mixed set during updates.
-Recovery advances toward the recorded generation, checks external drift, and
-does not roll back automatically. See [deployment details](deployment.md).
+Local deployment is convergent, with a per-destination receipt and resource
+locks. Atomic rename applies to one file at a time, so readers can observe a
+mixed set during updates. A rerun completes interrupted work, checks content
+changed by another writer, and does not roll back. See
+[deployment details](deployment.md).
 
 ## Scope and verification
 
@@ -137,7 +138,7 @@ Implemented commands are `issue`, `renew`, `deploy`, `list`, `show`, `update`, h
 Optional YAML/flags, Let's Encrypt, Cloudflare, OVH, and both local deployment
 targets are wired together. Tests exercise HTTP/JWS issuance with the real ACME
 library, signed provider requests, wildcard coexistence, key rotation, loss of
-responses, retained generations, partial deployment, replay, and read-only CLI.
+responses, retained generations, partial deployment, converging reruns, and read-only CLI.
 
 Automated tests use local services and simulated DSM layouts; they do not prove
 compatibility with every NAS or live provider configuration. Installer/updater

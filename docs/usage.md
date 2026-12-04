@@ -166,8 +166,8 @@ default threshold is the final third of the certificate's lifetime; set
 `renew_before` to override it. With `--deploy`, destinations already holding the
 same generation are verified and skipped, without rewriting files or running
 callbacks. New or outdated destinations receive the stored generation even
-when renewal is not due. Unfinished deployments are resumed first; after a
-successful recovery, renewal is evaluated in the same command.
+when renewal is not due. An unfinished deployment does not delay renewal: the
+destination receives the latest generation the next time it is deployed.
 
 To explicitly republish the saved certificate and rerun its DSM callbacks:
 
@@ -175,26 +175,25 @@ To explicitly republish the saved certificate and rerun its DSM callbacks:
 sudo xcertm deploy --config ./xcertm.yaml --certificate web --force
 ```
 
-`deploy --force` does not issue a certificate. It can overwrite changed output
-files and creates a fresh deployment operation. It retains path, permission and
-binding checks. An unfinished operation is recovered using its original journal
-instead of being discarded; run the forced command again after recovery if
-you still need a fresh publication. `renew --force`, in contrast, requests a new
-certificate generation.
+`deploy --force` does not issue a certificate. It overwrites output files changed
+by another writer, adopts existing files XCertM never published, and reruns
+every callback. It retains path, permission and binding checks. `renew --force`,
+in contrast, requests a new certificate generation.
 
-When deployed files changed after a completed deployment, the error lists each
-file and what differs, then the possible action:
+Only content counts as a change: a different mode or owner on an output file is
+kept as is (DSM itself sets archive files to `0400`), except unsafe private-key
+permissions, which are always refused. On DSM, a file whose content changed
+since XCertM last wrote it is overwritten with a warning. On a filesystem
+destination, the run stops and lists the changed files:
 
 ```text
-deployed files changed since the last completed deployment
-  /usr/syno/etc/certificate/_archive/ABC123/privkey.pem: mode 0400 (recorded 0600); content identical
-  /usr/syno/etc/certificate/_archive/ABC123/cert.pem: content differs
-  action: if this change is expected, `xcertm deploy --force` republishes the stored generation; ...
+deployment files changed since xcertm last published them
+  /etc/example/tls/fullchain.pem: content differs from the version xcertm last published
+  action: if this change is expected, `xcertm deploy --force` overwrites these files; ...
 ```
 
-Identify the other writer before forcing: DSM, another tool, or another
-destination configured on the same files would overwrite the republished
-certificate again.
+Identify the other writer before forcing: another tool, or another destination
+configured on the same files, would overwrite the certificate again.
 
 To check for renewal every day, schedule this command as root with **DSM Task
 Scheduler** or **cron**, replacing the paths with your actual locations:
@@ -218,7 +217,8 @@ if you need another location.
 If a DSM callback fails, XCertM continues with the other assigned services and
 reports `partial` with a nonzero exit code. Each service shows whether its files
 were published and whether its callback succeeded, failed, was unavailable or
-is still pending. Check the details with:
+is still pending, with the cause of a failure (exit status, signal or timeout,
+and duration; never the script's output). Check the details with:
 
 ```sh
 sudo xcertm show web
@@ -236,11 +236,6 @@ not leave the deployment pending. A declared callback that is missing, unsafe
 or fails remains an error. In particular, a nonzero native exit code is not
 ignored just because a package might be unused.
 
-An unfinished DSM destination reserves its certificate files, not the entire
-archive. Other entries can deploy while it awaits activation, provided they do
-not share those files. Entries sharing an assigned service remain protected
-against overlapping writes.
-
 After resolving an activation error, repeat the deployment with the same
 configuration:
 
@@ -248,14 +243,16 @@ configuration:
 sudo xcertm deploy --config ./xcertm.yaml --certificate web
 ```
 
-XCertM keeps the same certificate and retries only unfinished callbacks. If the
-services assigned to the DSM certificate entry changed in the meantime (added,
-removed or reordered), recovery stops and lists the difference; restore the
-recorded assignments before retrying. `deploy --force` cannot bypass an
-unfinished operation. Do not
-delete the saved state or request another certificate to resolve a service
-reload error. See [deployment and recovery](architecture/deployment.md#dsm-target)
-for callback selection, remaining limitations and journal compatibility.
+XCertM rewrites only files whose content differs and retries only the callbacks
+that have not succeeded. Services assigned to the DSM entry are read again at
+each run: reordering is ignored, and added or removed services are reported.
+Do not delete the saved state or request another certificate to resolve a
+service reload error. See [deployment and recovery](architecture/deployment.md#dsm-target)
+for callback selection and remaining limitations.
+
+The first run after upgrading from a version that used deployment journals
+rewrites nothing that is already up to date but reactivates every DSM service
+once; run it outside busy hours.
 
 ## Without a configuration file
 

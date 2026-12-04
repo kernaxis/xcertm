@@ -153,9 +153,9 @@ DSM volumes; ensure the chosen path survives upgrades in your installation.
 
 The root's parent must exist. XCertM creates its root/subdirectories with mode
 `0700`; existing ones must be private and owned by the executing user. Store
-files containing keys and journals have mode `0600`. The root contains accounts,
+files containing keys and deployment receipts have mode `0600`. The root contains accounts,
 certificate generations, pending issuance, deployment requests and deployment
-journals, not just published output files. Back up the complete store securely.
+receipts, not just published output files. Back up the complete store securely.
 No keys or recovery records are automatically pruned.
 
 ## Lifecycle commands
@@ -260,24 +260,20 @@ them. Changing these inputs while issuance is pending is rejected. For DNS
 cleanup after issuance, the stored generation is reused without reissuing.
 HTTP 429 retry deadlines are persisted; retry after the indicated time.
 
-An interrupted deployment retains its original destination parameters and key
-material. Use `deploy` with that certificate/destination to reconcile it; another
-issuance is blocked while known deployment work remains unfinished. With
-`issue --deploy` or `renew --deploy`, recovery is followed by the normal issuance
-or renewal decision. A recovery failure alone never causes another issuance.
-Independent selected destinations can still receive the latest stored generation.
-Successful recovery without an issuance reports `recovered`.
+An interrupted or partially failed deployment is completed by running `deploy`
+(or `issue`/`renew --deploy`) again. Unfinished deployments do not block
+issuance or renewal: each destination receives the latest stored generation,
+rewriting only differing files and retrying only callbacks that have not
+succeeded. Until it completes, a destination keeps the parameters it was started
+with; a configuration change applies once it has completed. A deployment failure
+never causes another issuance.
 
-`--force` on `issue`/`renew` requests a new generation after successful recovery.
-On `deploy`, it creates a fresh publication of stored material and reruns the
-callbacks; there is no ACME or DNS request. It permits overwriting ordinary file
-drift or explicitly adopting existing filesystem outputs, while preserving
-safe paths, binding and private-key metadata checks. Pending journals and orphan
-markers are never discarded. If work is actually pending, `deploy --force`
-recovers it first; repeat the command after completion to force publication.
-Ordinary deployments reuse the completed operation identity even after a forced
-deployment, so a scheduled renewal does not republish it again. Successful
-verification returns `unchanged: true` in the deployment result JSON.
+`--force` on `issue`/`renew` requests a new generation. On `deploy`, it
+republishes stored material and reruns every callback; there is no ACME or DNS
+request. It permits overwriting changed files or adopting existing outputs,
+while preserving safe paths, binding and private-key permission checks. A run
+with nothing to write or activate returns `unchanged: true` in the deployment
+result JSON, so a scheduled renewal after a forced deployment does nothing.
 
 Automatic DSM entry creation has a separate durable mapping and registration
 record. Retry with the same store, destination, certificate and generation;
@@ -285,9 +281,12 @@ an interrupted `INFO` update is reconciled before certificate publication. Do
 not delete the mapping or `.xcertm-dsm-create` marker to force a new entry.
 If DSM's index or the reserved directory changed during incomplete registration,
 recovery stops in conflict. A removed managed entry is not silently replaced.
+Until that first deployment is recorded, the entry stays bound to the generation
+that started its creation.
 
-Drift/conflicts are reported for manual resolution, never silently overwritten.
-See [deployment and recovery](deployment.md) for file guarantees and limits.
+Content changed by another writer is overwritten with a warning on DSM and
+refused on filesystem destinations unless forced. See
+[deployment and recovery](deployment.md) for file guarantees and limits.
 
 ## Read-only inspection
 

@@ -121,7 +121,7 @@ installer lock before removing it and retrying. An installation directory
 mounted `noexec` cannot run the staged binary and is rejected by the version check.
 
 The old binary remains in place until replacement. Configuration, keys,
-generations and recovery journals are never migrated or deleted. Versioned
+generations and deployment state are never migrated or deleted by the updater. Versioned
 license directories can remain after an interrupted update. There is no
 transaction across binary and documentation and no automatic rollback after
 replacement. Already running processes continue using their existing executable.

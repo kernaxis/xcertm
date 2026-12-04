@@ -3,9 +3,7 @@
 package deploy_test
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -45,31 +43,18 @@ func TestFilesystemDeploymentAndRenewedGeneration(t *testing.T) {
 			t.Fatal("unsafe output permissions")
 		}
 	}
-	j := journal(t, root, "web")
-	if !j.Completed() || j.GenerationID != "g2" {
+	r := receipt(t, root, "web")
+	if !r.Completed() || r.GenerationID != "g2" || r.Fingerprint == "" || len(r.Files) != 2 {
 		t.Fatal("latest receipt missing")
 	}
-	if j.GenerationSource != g2.Provenance().Source || j.GenerationReference != g2.Provenance().Reference || !j.ValidatedAt.Equal(g2.ValidatedAt()) {
-		t.Fatal("generation provenance was not retained")
-	}
-	stages, err := filepath.Glob(filepath.Join(journalDir(root, "web"), "operation-*"))
-	if err != nil || len(stages) != 2 {
-		t.Fatal("previous generation material was discarded")
-	}
-	for _, stage := range stages {
-		info, err := os.Stat(stage)
-		if err != nil || info.Mode().Perm() != 0700 {
-			t.Fatal("unsafe stage directory")
-		}
-		info, err = os.Stat(filepath.Join(stage, "file-0"))
-		if err != nil || info.Mode().Perm() != 0600 {
-			t.Fatal("unsafe staged key")
-		}
+	// Generations are re-rendered from the store on every run: nothing is staged.
+	if stages, err := filepath.Glob(filepath.Join(stateDir(root, "web"), "operation-*")); err != nil || len(stages) != 0 {
+		t.Fatal("deployment staged a copy of the private key")
 	}
 }
 
 func TestFilesystemRecoversEveryBoundary(t *testing.T) {
-	for _, point := range []string{"prepared", "file-0", "file-1", "group-files"} {
+	for _, point := range []string{"prepared", "file-0", "file-1", "published"} {
 		t.Run(point, func(t *testing.T) {
 			root, dir := privateTempDir(t), t.TempDir()
 			config := filesystem.Config{DestinationID: "web", Directory: dir}
@@ -94,21 +79,23 @@ func TestFilesystemRecoversEveryBoundary(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer restarted.Close()
-			r, err := restarted.Recover(context.Background())
+			r, err := restarted.Deploy(context.Background(), "op1", g)
 			if err != nil || !r.Completed || r.OperationID != "op1" {
-				t.Fatalf("recovery failed: %v", err)
+				t.Fatalf("rerun failed: %v", err)
 			}
 			checkPublished(t, dir, g, true)
-			if _, err := os.Stat(filepath.Join(dir, ".xcertm-pending")); !os.IsNotExist(err) {
-				t.Fatal("resource remains claimed")
-			}
 		})
 	}
 }
 
-func TestFilesystemConflictPreflight(t *testing.T) {
-	for _, kind := range []string{"content", "mode", "stage", "directory", "journal", "metadata"} {
-		t.Run(kind, func(t *testing.T) {
+// Changes made between an interrupted run and its rerun are judged like any
+// other: an unpublished destination still refuses untracked files.
+func TestFilesystemChangesBeforeFirstPublication(t *testing.T) {
+	for _, tc := range []struct {
+		kind   string
+		refuse bool
+	}{{"content", true}, {"unsafe-key", true}, {"directory", false}, {"receipt", true}} {
+		t.Run(tc.kind, func(t *testing.T) {
 			root, dir := privateTempDir(t), t.TempDir()
 			config := filesystem.Config{DestinationID: "web", Directory: dir}
 			s, err := filesystem.Open(root, config)
@@ -117,7 +104,7 @@ func TestFilesystemConflictPreflight(t *testing.T) {
 			}
 			g := generation(t, "g1", false)
 			s.After = func(at string) error {
-				if at == "prepared" {
+				if at == "file-0" {
 					return errors.New("interrupted")
 				}
 				return nil
@@ -126,40 +113,39 @@ func TestFilesystemConflictPreflight(t *testing.T) {
 				t.Fatal("expected interruption")
 			}
 			s.Close()
-			j := journal(t, root, "web")
-			switch kind {
+			switch tc.kind {
 			case "content":
 				write(t, filepath.Join(dir, "fullchain.pem"), []byte("external"), 0600)
-			case "mode":
-				m := read(t, filepath.Join(journalDir(root, "web"), j.Stage, "file-1"))
-				write(t, filepath.Join(dir, "fullchain.pem"), m, 0644)
-			case "stage":
-				write(t, filepath.Join(journalDir(root, "web"), j.Stage, "file-1"), []byte("damaged"), 0600)
+			case "unsafe-key":
+				if err := os.Chmod(filepath.Join(dir, "privkey.pem"), 0644); err != nil {
+					t.Fatal(err)
+				}
 			case "directory":
 				if err := os.Rename(dir, dir+"-old"); err != nil {
 					t.Fatal(err)
 				}
 				defer os.RemoveAll(dir + "-old")
 				mkdir(t, dir)
-			case "journal":
-				j.Groups[0].Files = []int{100, 1}
-				data, _ := json.Marshal(j)
-				write(t, filepath.Join(journalDir(root, "web"), "current.json"), data, 0600)
-			case "metadata":
-				j.Files[0].After.UID++
-				data, _ := json.Marshal(j)
-				write(t, filepath.Join(journalDir(root, "web"), "current.json"), data, 0600)
+			case "receipt":
+				write(t, filepath.Join(stateDir(root, "web"), "receipt.json"), []byte(`{"version":2}`), 0600)
 			}
 			restarted, err := filesystem.Open(root, config)
 			if err == nil {
 				defer restarted.Close()
-				_, err = restarted.Recover(context.Background())
+				_, err = restarted.Deploy(context.Background(), "op1", g)
+			}
+			if !tc.refuse {
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkPublished(t, dir, g, true)
+				return
 			}
 			if err == nil {
 				t.Fatal("conflict was ignored")
 			}
-			if _, err := os.Stat(filepath.Join(dir, "privkey.pem")); !os.IsNotExist(err) {
-				t.Fatal("key written before conflict preflight")
+			if _, statErr := os.Stat(filepath.Join(dir, "fullchain.pem")); tc.kind != "content" && !os.IsNotExist(statErr) {
+				t.Fatal("certificate written despite the conflict")
 			}
 		})
 	}
@@ -191,7 +177,7 @@ func TestFilesystemDetectsDriftAndRejectsUntrackedFiles(t *testing.T) {
 	}
 }
 
-func TestFilesystemLocksPendingOwnershipAndIndependentTargets(t *testing.T) {
+func TestFilesystemLocksAndIndependentTargets(t *testing.T) {
 	root, a, b := privateTempDir(t), t.TempDir(), t.TempDir()
 	config := filesystem.Config{DestinationID: "a", Directory: a}
 	first, err := filesystem.Open(root, config)
@@ -219,15 +205,7 @@ func TestFilesystemLocksPendingOwnershipAndIndependentTargets(t *testing.T) {
 		t.Fatal("expected interruption")
 	}
 	first.Close()
-	other, err := filesystem.Open(privateTempDir(t), filesystem.Config{DestinationID: "other", Directory: a})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := other.Deploy(context.Background(), "other-op", g); err == nil {
-		t.Fatal("pending file ownership bypassed")
-	}
-	other.Close()
-	if !journal(t, root, "b").Completed() || journal(t, root, "a").Completed() {
+	if !receipt(t, root, "b").Completed() || receipt(t, root, "a").Completed() {
 		t.Fatal("destinations lost independent results")
 	}
 	restarted, err := filesystem.Open(root, config)
@@ -235,15 +213,10 @@ func TestFilesystemLocksPendingOwnershipAndIndependentTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
-	if _, err := restarted.Deploy(context.Background(), "different-op", g); err == nil {
-		t.Fatal("new operation replaced pending work")
+	if _, err := restarted.Deploy(context.Background(), "op-a", generation(t, "g1", false)); err == nil || !strings.Contains(err.Error(), "generation ID reused with different material") {
+		t.Fatalf("generation ID accepted different key material: %v", err)
 	}
-	if _, err := restarted.Deploy(context.Background(), "op-a", generation(t, "g1", false)); err == nil {
-		t.Fatal("operation ID accepted different key material")
-	}
-	if _, err := restarted.Recover(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	deployOK(t, restarted, "op-a", g)
 	checkPublished(t, a, g, true)
 	checkPublished(t, b, g, true)
 }
@@ -268,7 +241,7 @@ func TestFilesystemRejectsRetargetSymlinksAndBadNames(t *testing.T) {
 			if err == nil {
 				if kind == "retarget" {
 					s.After = func(at string) error {
-						if at == "prepared" {
+						if at == "file-0" {
 							return errors.New("interrupted")
 						}
 						return nil
@@ -294,7 +267,7 @@ func TestFilesystemRejectsRetargetSymlinksAndBadNames(t *testing.T) {
 	}
 }
 
-func TestFilesystemMissingJournalAndCancellation(t *testing.T) {
+func TestFilesystemCancellation(t *testing.T) {
 	root, dir := privateTempDir(t), t.TempDir()
 	s, err := filesystem.Open(root, filesystem.Config{DestinationID: "a", Directory: dir})
 	if err != nil {
@@ -303,27 +276,11 @@ func TestFilesystemMissingJournalAndCancellation(t *testing.T) {
 	defer s.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	g := generation(t, "g1", false)
-	if _, err := s.Deploy(ctx, "op", g); !errors.Is(err, context.Canceled) {
+	if _, err := s.Deploy(ctx, "op", generation(t, "g1", false)); !errors.Is(err, context.Canceled) {
 		t.Fatal("cancellation ignored")
 	}
-	s.After = func(at string) error {
-		if at == "prepared" {
-			return errors.New("interrupted")
-		}
-		return nil
-	}
-	if _, err := s.Deploy(context.Background(), "op", g); err == nil {
-		t.Fatal("expected interruption")
-	}
-	if err := os.Remove(filepath.Join(journalDir(root, "a"), "current.json")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Recover(context.Background()); err == nil || !strings.Contains(err.Error(), "without its journal") {
-		t.Fatal("missing journal ignored")
-	}
-	if _, err := s.Republish(context.Background(), "forced", g); err == nil {
-		t.Fatal("force bypassed a marker without its journal")
+	if _, err := os.Stat(filepath.Join(dir, "privkey.pem")); !os.IsNotExist(err) {
+		t.Fatal("cancelled run wrote a file")
 	}
 }
 
@@ -393,13 +350,10 @@ func TestFilesystemCrashReleasesLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
-	if _, err := restarted.Recover(context.Background()); err != nil {
+	if _, err := restarted.Deploy(context.Background(), "op", g); err != nil {
 		t.Fatal(err)
 	}
 	checkPublished(t, dir, g, true)
-	if !bytes.Equal(read(t, filepath.Join(dir, "privkey.pem")), read(t, filepath.Join(journalDir(root, "crash"), journal(t, root, "crash").Stage, "file-0"))) {
-		t.Fatal("recovered key differs")
-	}
 }
 
 func TestFilesystemCrashHelper(t *testing.T) {
@@ -417,6 +371,7 @@ func TestFilesystemCrashHelper(t *testing.T) {
 		}
 		return nil
 	}
-	_, err = s.Recover(context.Background())
+	// Another generation, as after an issuance that raced the crash.
+	_, err = s.Deploy(context.Background(), "child-op", generation(t, "child", false))
 	t.Fatalf("crash boundary not reached: %v", err)
 }

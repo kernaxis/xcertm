@@ -179,16 +179,27 @@ func (t *target) readEntry(certificateID string) (*managedEntry, error) {
 	return &entry, nil
 }
 
-// Validate the retained mapping even on receipt-only replays, which intentionally
-// skip configuration guards in the generic file coordinator.
+// recorded reports whether a deployment to this destination already happened,
+// either under the convergent model or under the earlier journal.
+func (t *target) recorded() (*state.Receipt, bool, error) {
+	store := state.ReceiptStore{Dir: t.stateDir}
+	receipt, err := store.Load()
+	if err != nil {
+		return nil, false, err
+	}
+	legacy, err := store.HasLegacyJournal()
+	return receipt, receipt != nil || legacy, err
+}
+
+// Validate the retained mapping before any deployment work.
 func (t *target) checkAutomaticEntry() error {
-	journal, err := (&state.Store{Dir: t.stateDir}).Load()
+	receipt, recorded, err := t.recorded()
 	if err != nil {
 		return err
 	}
 	entry, err := t.readEntry("")
 	if os.IsNotExist(err) {
-		if journal != nil {
+		if recorded {
 			return errors.New("automatic DSM entry mapping is missing for a recorded deployment")
 		}
 		return nil
@@ -196,8 +207,8 @@ func (t *target) checkAutomaticEntry() error {
 	if err != nil {
 		return err
 	}
-	if journal != nil && (entry.ID != journal.Target || entry.CertificateID != journal.CertificateID || !entry.Registered) {
-		return errors.New("automatic DSM mapping differs from its deployment journal")
+	if receipt != nil && (entry.ID != receipt.Target || entry.CertificateID != receipt.CertificateID || !entry.Registered) {
+		return errors.New("automatic DSM mapping differs from its deployment receipt")
 	}
 	if entry.Registered {
 		if err := t.checkRegisteredEntry(entry); err != nil {
@@ -304,20 +315,6 @@ func (t *target) reserveDirectory(info map[string]json.RawMessage) (state.Direct
 	return state.Directory{}, errors.New("unable to reserve a unique six-character DSM entry ID")
 }
 
-func (t *target) InitializationPaths(generation domain.Generation) ([]string, error) {
-	if !t.automatic() {
-		return nil, nil
-	}
-	entry, err := t.readEntry(generation.CertificateID())
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	if entry != nil && entry.Registered {
-		return nil, nil
-	}
-	return []string{filepath.Join(t.archive, "INFO")}, nil
-}
-
 func (t *target) Initialize(ctx context.Context, operationID string, generation domain.Generation, boundary func(string) error) error {
 	if !t.automatic() {
 		return nil
@@ -340,7 +337,7 @@ func (t *target) Initialize(ctx context.Context, operationID string, generation 
 	}
 	fingerprint := state.Digest(identity)
 	owner := creationOwner{1, t.stateDir, t.config.DestinationID, certificateID, operationID, generation.ID(), fingerprint}
-	journal, err := state.Inspect(filepath.Join(t.stateDir, "current.json"))
+	_, recorded, err := t.recorded()
 	if err != nil {
 		return err
 	}
@@ -348,7 +345,9 @@ func (t *target) Initialize(ctx context.Context, operationID string, generation 
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if entry != nil && !journal.Exists && (entry.OperationID != operationID || entry.GenerationID != generation.ID() || entry.Fingerprint != fingerprint) {
+	// Until a first deployment is recorded, a reserved or registered entry
+	// belongs to the operation that created it.
+	if entry != nil && !recorded && (entry.OperationID != operationID || entry.GenerationID != generation.ID() || entry.Fingerprint != fingerprint) {
 		return errors.New("DSM entry initialization must resume its original operation and generation")
 	}
 	if err == nil && entry.Registered {
@@ -367,7 +366,7 @@ func (t *target) Initialize(ctx context.Context, operationID string, generation 
 		return nil
 	}
 	if entry == nil {
-		if journal.Exists {
+		if recorded {
 			return errors.New("automatic DSM entry mapping is missing for a recorded deployment")
 		}
 	}
