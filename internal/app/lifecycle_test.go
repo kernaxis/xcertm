@@ -805,11 +805,11 @@ func TestIssueToDSMAndFilesystemWithFailedReloadRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.State != "recovered" || l.finalizations != 1 {
-		t.Fatal("recovery caused another issuance")
+	if out.State != "reused" || l.finalizations != 1 {
+		t.Fatal("rerun caused another issuance")
 	}
-	if len(out.Deployments) != 2 || len(out.Deployments[0].Services) != 1 || out.Deployments[0].Services[0].Activation != "callback-succeeded" || !out.Deployments[1].Unchanged {
-		t.Fatal("recovered callback outcome not reported", out.Deployments)
+	if len(out.Deployments) != 2 || !out.Deployments[0].Unchanged || len(out.Deployments[1].Services) != 1 || out.Deployments[1].Services[0].Activation != "callback-succeeded" || out.Deployments[1].Services[0].Error != "" {
+		t.Fatal("converged callback outcome not reported", out.Deployments)
 	}
 	for _, dir := range []string{filepath.Join(archive, "ABC123"), service} {
 		data, err := os.ReadFile(filepath.Join(dir, "fullchain.pem"))
@@ -906,7 +906,7 @@ func TestIssueToAutomaticDSMEntryAndRecoverWithoutReissuing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.State != "recovered" || second.GenerationID != first.GenerationID || lab.finalizations != 1 || entryID() != id {
+	if second.State != "reused" || second.GenerationID != first.GenerationID || lab.finalizations != 1 || entryID() != id {
 		t.Fatal("registration recovery duplicated issuance or DSM entry")
 	}
 	third, err := a.Issue(context.Background(), r, app.RunOptions{Force: true, Deploy: true})

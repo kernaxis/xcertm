@@ -192,8 +192,8 @@ func TestForcedDeployCanAdoptOutputsAfterFirstPreparationFailed(t *testing.T) {
 	}
 	options.ForceDeploy = true
 	out, err := app.New(root, options).Deploy(context.Background(), r)
-	if err != nil || len(out.Deployments) != 1 || !out.Deployments[0].Completed || out.Deployments[0].OperationID != pending[0].OperationID || out.GenerationID != first.GenerationID || l.finalizations != 1 {
-		t.Fatalf("force could not adopt outputs using the original operation: %+v, %v", out, err)
+	if err != nil || len(out.Deployments) != 1 || !out.Deployments[0].Completed || out.GenerationID != first.GenerationID || l.finalizations != 1 {
+		t.Fatalf("force could not adopt outputs: %+v, %v", out, err)
 	}
 }
 
@@ -232,14 +232,16 @@ func TestRenewEvaluatesDeadlineAfterRecoveringDeployment(t *testing.T) {
 	}
 }
 
-func TestFailedRecoveryDoesNotIssueAndStillDeploysIndependentDestination(t *testing.T) {
+// An unfinished deployment no longer pins issuance to its generation: renewal
+// proceeds, and the destination converges to the latest generation.
+func TestUnfinishedDeploymentDoesNotBlockRenewal(t *testing.T) {
 	credentials(t)
 	l := newLaboratory(t)
-	root := filepath.Join(t.TempDir(), "state")
-	r := request("cloudflare", t.TempDir())
+	root, dir := filepath.Join(t.TempDir(), "state"), t.TempDir()
+	r := request("cloudflare", dir)
 	options := l.options()
 	options.After = func(point string) error {
-		if point == "deploy-prepared" {
+		if point == "deploy-published" {
 			return errors.New("interrupted")
 		}
 		return nil
@@ -248,6 +250,9 @@ func TestFailedRecoveryDoesNotIssueAndStillDeploysIndependentDestination(t *test
 	if err == nil {
 		t.Fatal("expected interrupted deployment")
 	}
+	if _, err := app.New(root, l.options()).Issue(context.Background(), r, app.RunOptions{}); err != nil {
+		t.Fatalf("unfinished deployment blocked a plain issuance: %v", err)
+	}
 	r.Certificate.Destinations = append(r.Certificate.Destinations, "independent")
 	r.Destinations["independent"] = config.Destination{Type: "filesystem", Directory: t.TempDir()}
 	interrupted := false
@@ -255,12 +260,20 @@ func TestFailedRecoveryDoesNotIssueAndStillDeploysIndependentDestination(t *test
 	options.After = func(point string) error {
 		if point == "deploy-file-0" && !interrupted {
 			interrupted = true
-			return errors.New("recovery interrupted")
+			return errors.New("interrupted again")
 		}
 		return nil
 	}
 	out, err := app.New(root, options).Issue(context.Background(), r, app.RunOptions{Renew: true, Deploy: true, Force: true})
-	if err == nil || l.finalizations != 1 || out.GenerationID != first.GenerationID || len(out.Deployments) != 2 || out.Deployments[0].Completed || !out.Deployments[1].Completed {
-		t.Fatalf("failed recovery issued again or blocked an independent destination: %+v, %v", out, err)
+	if err == nil || l.finalizations != 2 || out.GenerationID == first.GenerationID || len(out.Deployments) != 2 || out.Deployments[0].Completed || !out.Deployments[1].Completed {
+		t.Fatalf("renewal blocked or an independent destination was held back: %+v, %v", out, err)
+	}
+	out, err = app.New(root, l.options()).Deploy(context.Background(), r)
+	if err != nil || l.finalizations != 2 || len(out.Deployments) != 2 || !out.Deployments[0].Completed || out.Deployments[0].GenerationID != out.GenerationID {
+		t.Fatalf("destination did not converge to the latest generation: %+v, %v", out, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "fullchain.pem"))
+	if err != nil || !strings.Contains(string(data), "BEGIN CERTIFICATE") {
+		t.Fatal("latest generation not published", err)
 	}
 }

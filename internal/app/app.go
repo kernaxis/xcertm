@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	issuer "github.com/kernaxis/xcertm/internal/acme"
@@ -153,32 +152,8 @@ func (a *Service) Issue(ctx context.Context, r config.Request, options RunOption
 		return out, err
 	}
 	defer s.Close()
-	requests, err := s.Deployments(r.ID)
-	if err != nil {
-		return out, err
-	}
-	recovered := false
-	attempted := map[string]string{}
-	var recoveryErr error
-	for _, d := range requests {
-		if d.Completed || d.Environment != r.ACME.Environment {
-			continue
-		}
-		if !options.Deploy || !slices.Contains(r.Certificate.Destinations, d.ID) {
-			return out, fmt.Errorf("destination %q has unfinished work; resume it with deploy before another issuance", d.ID)
-		}
-		out.GenerationID = d.GenerationID
-		r.Destinations[d.ID] = d.Destination
-		attempted[d.ID] = d.GenerationID
-		result, err := a.publish(ctx, s, d, false)
-		out.Deployments = append(out.Deployments, result)
-		if err != nil {
-			recoveryErr = errors.Join(recoveryErr, fmt.Errorf("destination %q: %w", d.ID, err))
-			continue
-		}
-		recovered = true
-		out.GenerationID = d.GenerationID
-	}
+	// Unfinished deployments do not hold back issuance: each destination
+	// converges to the latest generation the next time it is deployed.
 	pending, err := s.Pending(r.ID)
 	if err != nil {
 		return out, err
@@ -187,17 +162,6 @@ func (a *Service) Issue(ctx context.Context, r config.Request, options RunOption
 	need := options.Force || os.IsNotExist(loadErr)
 	if loadErr != nil && !os.IsNotExist(loadErr) {
 		return out, loadErr
-	}
-	if recoveryErr != nil {
-		// Keep the pending generation recoverable. Independent destinations may
-		// still receive the latest stored material, without another issuance.
-		if loadErr == nil && options.Deploy {
-			out.GenerationID = g.ID()
-			results, err := a.deploySelected(ctx, s, r, g, attempted)
-			out.Deployments = mergeDeployments(out.Deployments, results)
-			recoveryErr = errors.Join(recoveryErr, err)
-		}
-		return out, recoveryErr
 	}
 	if loadErr == nil {
 		leaf, err := x509.ParseCertificate(g.CertificateDER())
@@ -254,9 +218,6 @@ func (a *Service) Issue(ctx context.Context, r config.Request, options RunOption
 	if options.Renew {
 		out.State = "not-due"
 	}
-	if recovered {
-		out.State = "recovered"
-	}
 	if need || pending != nil {
 		if pending != nil && a.options.Progress != nil {
 			a.options.Progress("Resuming pending issuance operation")
@@ -280,8 +241,7 @@ func (a *Service) Issue(ctx context.Context, r config.Request, options RunOption
 		if len(r.Certificate.Destinations) == 0 {
 			return out, errors.New("no deployment destination selected; certificate is stored")
 		}
-		results, err := a.deploySelected(ctx, s, r, g, attempted)
-		out.Deployments = mergeDeployments(out.Deployments, results)
+		out.Deployments, err = a.deploySelected(ctx, s, r, g)
 		return out, err
 	}
 	return out, nil
@@ -311,11 +271,11 @@ func (a *Service) Deploy(ctx context.Context, r config.Request) (Outcome, error)
 		return out, errors.New("no deployment destination selected")
 	}
 	out.GenerationID = g.ID()
-	out.Deployments, err = a.deploySelected(ctx, s, r, g, nil)
+	out.Deployments, err = a.deploySelected(ctx, s, r, g)
 	return out, err
 }
 
-func (a *Service) deploySelected(ctx context.Context, s *store.Store, r config.Request, g domain.Generation, attempted map[string]string) ([]deploy.Result, error) {
+func (a *Service) deploySelected(ctx context.Context, s *store.Store, r config.Request, g domain.Generation) ([]deploy.Result, error) {
 	previous, err := s.Deployments("")
 	if err != nil {
 		return nil, err
@@ -327,9 +287,6 @@ func (a *Service) deploySelected(ctx context.Context, s *store.Store, r config.R
 	var results []deploy.Result
 	var combined error
 	for _, id := range r.Certificate.Destinations {
-		if attempted[id] == g.ID() {
-			continue
-		}
 		d := store.Deployment{ID: id, CertificateID: r.ID, GenerationID: g.ID(), Environment: r.ACME.Environment, OperationID: g.ID() + ":" + id, Destination: r.Destinations[id]}
 		force := a.options.ForceDeploy
 		newForcedOperation := force
@@ -338,29 +295,19 @@ func (a *Service) deploySelected(ctx context.Context, s *store.Store, r config.R
 				combined = errors.Join(combined, fmt.Errorf("destination %q belongs to another certificate", id))
 				continue
 			}
-			if !old.Completed {
-				if old.Environment != r.ACME.Environment {
-					combined = errors.Join(combined, fmt.Errorf("destination %q has unfinished work in another ACME environment", id))
-					continue
-				}
-				pending := true
-				var receipt deploy.Result
-				if force {
-					receipt, err = deploy.Inspect(a.Root, id)
-					if err != nil {
-						combined = errors.Join(combined, err)
-						continue
-					}
-					// Missing or older receipts cannot prove initialization finished.
-					pending = receipt.OperationID != old.OperationID || !receipt.Completed
-				}
-				if pending {
-					d = old
-					newForcedOperation = false
-					// Before a journal exists, preserve the initialization identity
-					// while still allowing explicit adoption of safe output files.
-					force = force && receipt.OperationID == ""
-				}
+			pinned, err := a.initializationPending(old)
+			if err != nil {
+				combined = errors.Join(combined, err)
+				continue
+			}
+			if pinned {
+				// Resume the entry creation with its own operation, generation
+				// and binding; --force may still adopt existing outputs.
+				d, newForcedOperation = old, false
+			} else if !old.Completed {
+				// Finish where unfinished work started: a configuration change
+				// applies once this destination has completed.
+				d.Destination = old.Destination
 			} else if old.Environment == d.Environment && old.GenerationID == d.GenerationID {
 				d.OperationID = old.OperationID
 			}
@@ -387,6 +334,18 @@ func (a *Service) deploySelected(ctx context.Context, s *store.Store, r config.R
 		}
 	}
 	return results, combined
+}
+
+// initializationPending reports an automatic DSM entry whose creation started
+// but whose first publication was never recorded. Entry creation must finish
+// under the operation and generation that started it.
+func (a *Service) initializationPending(old store.Deployment) (bool, error) {
+	dest := old.Destination
+	if old.Completed || dest.Type != "dsm" || dest.Default || dest.CertificateID != "" {
+		return false, nil
+	}
+	receipt, err := deploy.Inspect(a.Root, old.ID)
+	return receipt.OperationID == "", err
 }
 
 func (a *Service) publish(ctx context.Context, s *store.Store, d store.Deployment, force bool) (deploy.Result, error) {

@@ -3,8 +3,6 @@ package app
 import (
 	"fmt"
 	"time"
-
-	"github.com/kernaxis/xcertm/internal/deploy"
 )
 
 func validityDuration(duration time.Duration) string {
@@ -25,21 +23,4 @@ func validityDuration(duration time.Duration) string {
 		value += fmt.Sprintf(" %ds", seconds)
 	}
 	return value
-}
-
-// Keep one final observation per destination when recovery precedes renewal.
-func mergeDeployments(previous, latest []deploy.Result) []deploy.Result {
-	for _, result := range latest {
-		found := false
-		for i := range previous {
-			if previous[i].DestinationID == result.DestinationID {
-				previous[i], found = result, true
-				break
-			}
-		}
-		if !found {
-			previous = append(previous, result)
-		}
-	}
-	return previous
 }
