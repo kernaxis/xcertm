@@ -58,23 +58,7 @@ func (t *target) Plan(g domain.Generation) (deploy.Plan, error) {
 	}
 	c := t.config
 	return deploy.Plan{Target: c.Directory, Batches: []state.Batch{{Name: "files", Files: []state.Content{
-		{Path: filepath.Join(c.Directory, c.KeyFile), Data: m.PrivateKey},
+		{Path: filepath.Join(c.Directory, c.KeyFile), Data: m.PrivateKey, Private: true},
 		{Path: filepath.Join(c.Directory, c.CertificateFile), Data: m.Fullchain},
 	}}}}, nil
-}
-
-func (t *target) Validate(j *state.Journal) error {
-	c := t.config
-	if j.Target != c.Directory || len(j.Groups) != 1 || j.Groups[0].Name != "files" || j.Groups[0].Reload != "" || len(j.Files) != 2 || len(j.Guards) != 0 || len(j.Directories) != 1 || j.Directories[0].Path != c.Directory {
-		return fmt.Errorf("invalid filesystem deployment plan")
-	}
-	for i, name := range []string{c.KeyFile, c.CertificateFile} {
-		if j.Files[i].Path != filepath.Join(c.Directory, name) || !j.Files[i].After.Exists || j.Files[i].After.Mode != 0600 {
-			return fmt.Errorf("invalid filesystem output or permissions")
-		}
-	}
-	if len(j.Groups[0].Files) != 2 || j.Groups[0].Files[0] != 0 || j.Groups[0].Files[1] != 1 {
-		return fmt.Errorf("invalid filesystem file group")
-	}
-	return nil
 }

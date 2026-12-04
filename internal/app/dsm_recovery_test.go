@@ -120,9 +120,11 @@ func TestForcedDeployPreservesAutomaticDSMInitializationWithoutReceipt(t *testin
 				if err != nil || forced.Deployments[0].OperationID == before.OperationID || forced.Deployments[0].GenerationID != first.GenerationID || !forced.Deployments[0].Completed {
 					t.Fatalf("completed recovery prevented an explicit republication: %+v, %v", forced, err)
 				}
+				// Force republishes the stored generation; identical files are
+				// left in place rather than rewritten.
 				keyAfter, err := os.Stat(keyPath)
-				if err != nil || os.SameFile(keyBefore, keyAfter) || lab.finalizations != 1 {
-					t.Fatal("force did not republish the stored generation or issued a new certificate", err)
+				if err != nil || !os.SameFile(keyBefore, keyAfter) || lab.finalizations != 1 {
+					t.Fatal("force rewrote identical files or issued a new certificate", err)
 				}
 				infoData, err := os.ReadFile(filepath.Join(archive, "INFO"))
 				if err != nil {

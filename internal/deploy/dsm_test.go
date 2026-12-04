@@ -81,14 +81,6 @@ func TestDSMDeployAndRecoverFailedService(t *testing.T) {
 			t.Fatal("obsolete chain was not removed")
 		}
 	}
-	other, err := dsm.Open(privateTempDir(t), l.config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := other.Deploy(context.Background(), "other-op", g); err == nil {
-		t.Fatal("another state root bypassed pending file ownership")
-	}
-	other.Close()
 	if err := os.Remove(filepath.Join(l.scriptDir, "fail-svc2")); err != nil {
 		t.Fatal(err)
 	}
@@ -97,9 +89,9 @@ func TestDSMDeployAndRecoverFailedService(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
-	r, err = restarted.Recover(context.Background())
+	r, err = restarted.Deploy(context.Background(), "op1", g)
 	if err != nil || !r.Completed {
-		t.Fatalf("recovery failed: %v", err)
+		t.Fatalf("rerun failed: %v", err)
 	}
 	calls := l.calls(t)
 	if count(calls, "svc1") != 1 || count(calls, "svc2") != 2 {
@@ -119,7 +111,7 @@ func TestDSMDeployAndRecoverFailedService(t *testing.T) {
 }
 
 func TestDSMRecoversEveryBoundary(t *testing.T) {
-	points := []string{"prepared", "file-0", "file-1", "file-2", "file-3", "file-4", "file-5", "file-6", "file-7", "file-8", "file-9", "file-10", "file-11", "group-archive", "reload-system/svc1", "group-system/svc1", "reload-system/svc2", "group-system/svc2"}
+	points := []string{"prepared", "file-0", "file-1", "file-2", "file-3", "file-4", "file-5", "file-6", "file-7", "file-8", "file-9", "file-10", "file-11", "published", "reload-system/svc1", "group-system/svc1", "reload-system/svc2", "group-system/svc2"}
 	for _, point := range points {
 		t.Run(point, func(t *testing.T) {
 			l := newDSM(t)
@@ -143,9 +135,9 @@ func TestDSMRecoversEveryBoundary(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer restarted.Close()
-			r, err := restarted.Recover(context.Background())
+			r, err := restarted.Deploy(context.Background(), "op1", g)
 			if err != nil || !r.Completed {
-				t.Fatalf("recovery failed: %v", err)
+				t.Fatalf("rerun failed: %v", err)
 			}
 			for _, dir := range l.dirs() {
 				checkPublished(t, dir, g, true)
@@ -163,9 +155,20 @@ func TestDSMRecoversEveryBoundary(t *testing.T) {
 	}
 }
 
-func TestDSMConfigurationAndContentConflicts(t *testing.T) {
-	for _, kind := range []string{"default", "INFO", "service-content", "permissions", "symlink"} {
-		t.Run(kind, func(t *testing.T) {
+// Changes made between two runs are either DSM's own (accepted) or unsafe
+// (refused before any write).
+func TestDSMChangesBetweenRuns(t *testing.T) {
+	for _, tc := range []struct {
+		kind   string
+		refuse bool
+	}{
+		{"default", true},
+		{"INFO", false},
+		{"service-content", false},
+		{"permissions", true},
+		{"symlink", true},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
 			l := newDSM(t)
 			s, err := dsm.Open(l.state, l.config)
 			if err != nil {
@@ -177,15 +180,16 @@ func TestDSMConfigurationAndContentConflicts(t *testing.T) {
 				}
 				return nil
 			}
-			if _, err := s.Deploy(context.Background(), "op", generation(t, "g1", false)); err == nil {
+			g := generation(t, "g1", false)
+			if _, err := s.Deploy(context.Background(), "op", g); err == nil {
 				t.Fatal("expected interruption")
 			}
 			s.Close()
-			switch kind {
+			switch tc.kind {
 			case "default":
 				write(t, filepath.Join(l.archive, "DEFAULT"), []byte("DEF456"), 0600)
 			case "INFO":
-				write(t, filepath.Join(l.archive, "INFO"), []byte(`{"ABC123":{"desc":"changed","services":[{"subscriber":"system","service":"svc1"},{"subscriber":"system","service":"svc2"}]}}`), 0600)
+				write(t, filepath.Join(l.archive, "INFO"), []byte(`{"ABC123":{"desc":"changed","services":[{"subscriber":"system","service":"svc2"},{"subscriber":"system","service":"svc1"}]}}`), 0600)
 			case "service-content":
 				write(t, filepath.Join(l.dirs()[2], "cert.pem"), []byte("external"), 0600)
 			case "permissions":
@@ -200,14 +204,24 @@ func TestDSMConfigurationAndContentConflicts(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer restarted.Close()
-			if _, err := restarted.Recover(context.Background()); err == nil {
-				t.Fatal("external change ignored")
+			_, err = restarted.Deploy(context.Background(), "op", g)
+			if !tc.refuse {
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, dir := range l.dirs() {
+					checkPublished(t, dir, g, true)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("unsafe change ignored")
 			}
 			if _, err := os.Stat(filepath.Join(l.archive, "ABC123/privkey.pem")); !os.IsNotExist(err) {
-				t.Fatal("archive changed before conflict preflight")
+				t.Fatal("archive changed before preflight finished")
 			}
 			if len(l.calls(t)) != 0 {
-				t.Fatal("service activated despite conflict")
+				t.Fatal("service activated despite a refused change")
 			}
 		})
 	}
@@ -251,13 +265,14 @@ func TestDSMDefaultTLSProfileAndMissingReloadScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if _, err := s.Deploy(context.Background(), "op", generation(t, "g1", false)); err == nil || !strings.Contains(err.Error(), "no DSM reload script") {
+	g := generation(t, "g1", false)
+	if _, err := s.Deploy(context.Background(), "op", g); err == nil || !strings.Contains(err.Error(), "no DSM reload script") {
 		t.Fatal("missing activation script reported success")
 	}
 	profile := filepath.Join(l.root, "usr/libexec/security-profile/tls-profile")
 	mkdir(t, profile)
 	write(t, filepath.Join(profile, "dsm.sh"), []byte("#!/bin/sh\nprintf 'default\\n' >> \"${0%/*}/calls\"\n"), 0700)
-	if _, err := s.Recover(context.Background()); err != nil {
+	if _, err := s.Deploy(context.Background(), "op", g); err != nil {
 		t.Fatal(err)
 	}
 	if strings.TrimSpace(string(read(t, filepath.Join(profile, "calls")))) != "default" {

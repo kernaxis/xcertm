@@ -5,7 +5,6 @@ package deploy_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,8 +76,9 @@ func TestDSMNativeReloaderFailureIsRetriedWithoutReplayingOthers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := s.Deploy(context.Background(), "op", generation(t, "g1", false))
-	if err == nil || r.Completed || strings.Contains(err.Error(), "SENSITIVE-SCRIPT-OUTPUT") || r.Services[0].Activation != "callback-failed" || r.Services[1].Activation != "callback-succeeded" {
+	g := generation(t, "g1", false)
+	r, err := s.Deploy(context.Background(), "op", g)
+	if err == nil || r.Completed || strings.Contains(err.Error(), "SENSITIVE-SCRIPT-OUTPUT") || strings.Contains(r.Services[0].Error, "SENSITIVE-SCRIPT-OUTPUT") || r.Services[0].Activation != "callback-failed" || r.Services[1].Activation != "callback-succeeded" {
 		t.Fatalf("incorrect partial result: %+v, %v", r, err)
 	}
 	s.Close()
@@ -90,9 +90,9 @@ func TestDSMNativeReloaderFailureIsRetriedWithoutReplayingOthers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
-	r, err = restarted.Recover(context.Background())
+	r, err = restarted.Deploy(context.Background(), "op", g)
 	if err != nil || !r.Completed || r.GenerationID != "g1" || count(l.calls(t), "svc2") != 1 {
-		t.Fatalf("incorrect native recovery: %+v, %v", r, err)
+		t.Fatalf("incorrect native rerun: %+v, %v", r, err)
 	}
 	if string(read(t, filepath.Join(target, "tool/calls"))) != "tls\ntls\n" {
 		t.Fatal("failed native callback not retried")
@@ -206,15 +206,16 @@ func TestDSMDeclaredPackageWithoutCallbackCompletesWithoutClaimingActivation(t *
 				t.Fatal(err)
 			}
 			defer s.Close()
-			r, err := s.Deploy(context.Background(), "op", generation(t, "g1", false))
+			g := generation(t, "g1", false)
+			r, err := s.Deploy(context.Background(), "op", g)
 			if err != nil || !r.Completed || r.Services[0].Activation != "not-available" || !r.Services[0].FilesPublished {
 				t.Fatalf("callback absence was not recorded accurately: %+v, %v", r, err)
 			}
 			if !strings.Contains(progress.String(), "files published without service activation") || count(l.calls(t), "svc2") != 1 {
 				t.Fatal("callback absence was hidden or blocked independent activation")
 			}
-			if r, err := s.Recover(context.Background()); err != nil || r.Services[0].Activation != "not-available" || count(l.calls(t), "svc2") != 1 {
-				t.Fatalf("recorded callback absence did not survive recovery: %+v, %v", r, err)
+			if r, err := s.Deploy(context.Background(), "op", g); err != nil || !r.Unchanged || r.Services[0].Activation != "not-available" || count(l.calls(t), "svc2") != 1 {
+				t.Fatalf("recorded callback absence did not survive a rerun: %+v, %v", r, err)
 			}
 		})
 	}
@@ -229,7 +230,8 @@ func TestDSMCertificateReloaderUsesDeclaredExecutableAndRetainsExitFailure(t *te
 		t.Fatal(err)
 	}
 	defer s.Close()
-	r, err := s.Deploy(context.Background(), "op", generation(t, "g1", false))
+	g := generation(t, "g1", false)
+	r, err := s.Deploy(context.Background(), "op", g)
 	if err == nil || !strings.Contains(err.Error(), "exit status 255") || r.Services[0].Activation != "callback-failed" || r.Services[1].Activation != "callback-succeeded" {
 		t.Fatalf("native failure was masked or blocked others: %+v, %v", r, err)
 	}
@@ -239,51 +241,7 @@ func TestDSMCertificateReloaderUsesDeclaredExecutableAndRetainsExitFailure(t *te
 	if err := os.Remove(filepath.Join(target, "tool/fail")); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := s.Recover(context.Background()); err != nil || !r.Completed || count(l.calls(t), "svc2") != 1 {
-		t.Fatalf("certificate callback recovery failed: %+v, %v", r, err)
-	}
-}
-
-func TestDSMLegacyPendingOperationCanResumeWithDeclaredTLSReloader(t *testing.T) {
-	l, target := packageDSM(t, "ExamplePackage", singleTLSResource)
-	s, err := dsm.Open(l.state, l.config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.After = func(point string) error {
-		if point == "group-archive" {
-			return errors.New("interrupted before service activation")
-		}
-		return nil
-	}
-	if _, err := s.Deploy(context.Background(), "original-op", generation(t, "original-generation", false)); err == nil {
-		t.Fatal("interruption not reached")
-	}
-	s.Close()
-	j := journal(t, l.state, "nas")
-	stage := j.Stage
-	j.Version = 1
-	for i := range j.Groups {
-		j.Groups[i].Published = false
-		j.Groups[i].Activation = ""
-	}
-	writeLegacyJournal(t, l, j, 1)
-	restarted, err := dsm.Open(l.state, l.config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer restarted.Close()
-	r, err := restarted.Recover(context.Background())
-	if err != nil || !r.Completed || r.OperationID != "original-op" || r.GenerationID != "original-generation" {
-		t.Fatalf("legacy operation not recovered: %+v, %v", r, err)
-	}
-	if journal(t, l.state, "nas").Stage != stage {
-		t.Fatal("migration replaced retained generation material")
-	}
-	if string(read(t, filepath.Join(target, "tool/calls"))) != "tls\n" {
-		t.Fatal("legacy recovery did not use native reloader")
-	}
-	if _, err := os.Stat(filepath.Join(l.root, "usr/local/share/certificate.d/calls")); !os.IsNotExist(err) {
-		t.Fatal("legacy recovery executed the package-starting hook")
+	if r, err := s.Deploy(context.Background(), "op", g); err != nil || !r.Completed || count(l.calls(t), "svc2") != 1 {
+		t.Fatalf("certificate callback rerun failed: %+v, %v", r, err)
 	}
 }

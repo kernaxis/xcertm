@@ -66,6 +66,7 @@ func Open(stateRoot string, config Config) (*deploy.Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	session.Progress = config.Progress
 	if t.automatic() {
 		if err := t.checkAutomaticEntry(); err != nil {
 			session.Close()
@@ -165,20 +166,22 @@ func (t *target) Plan(g domain.Generation) (deploy.Plan, error) {
 	if err != nil {
 		return deploy.Plan{}, err
 	}
-	plan := deploy.Plan{Target: id, AllowExisting: true, Guards: []state.Guard{{Path: filepath.Join(t.archive, "INFO"), JSONKey: id}}}
+	// DSM owns these files as much as xcertm does: it rewrites INFO, reorders
+	// services and changes modes. Existing files are adopted and third-party
+	// content changes are overwritten with a warning.
+	plan := deploy.Plan{Target: id, AllowExisting: true, OverwriteChanged: true}
 	if t.automatic() {
-		journal, err := state.Inspect(filepath.Join(t.stateDir, "current.json"))
+		// A dedicated entry starts empty: until its first publication is
+		// recorded, files found in it were not written by DSM or xcertm.
+		_, recorded, err := t.recorded()
 		if err != nil {
 			return deploy.Plan{}, err
 		}
-		plan.AllowExisting = journal.Exists
-	}
-	if t.config.UseDefault {
-		plan.Guards = append(plan.Guards, state.Guard{Path: filepath.Join(t.archive, "DEFAULT")})
+		plan.AllowExisting = recorded
 	}
 	batch := func(name, dir, reload string) state.Batch {
 		return state.Batch{Name: name, Reload: reload, Files: []state.Content{
-			{Path: filepath.Join(dir, "privkey.pem"), Data: m.PrivateKey},
+			{Path: filepath.Join(dir, "privkey.pem"), Data: m.PrivateKey, Private: true},
 			{Path: filepath.Join(dir, "cert.pem"), Data: m.Certificate},
 			{Path: filepath.Join(dir, "chain.pem"), Data: m.Chain, Remove: len(m.Chain) == 0},
 			{Path: filepath.Join(dir, "fullchain.pem"), Data: m.Fullchain},
@@ -193,96 +196,4 @@ func (t *target) Plan(g domain.Generation) (deploy.Plan, error) {
 		plan.Batches = append(plan.Batches, batch(serviceKey(s), dir, serviceKey(s)))
 	}
 	return plan, nil
-}
-
-func (t *target) Validate(j *state.Journal) error {
-	if err := t.checkCreationOwner(); err != nil {
-		return err
-	}
-	if !safeComponent(j.Target) {
-		return errors.New("invalid journal DSM target")
-	}
-	id, err := t.selectedID(j.CertificateID)
-	if err != nil {
-		return err
-	}
-	if j.Target != id {
-		return fmt.Errorf("DSM certificate entry %q recorded by the pending operation differs from the configured entry %q", j.Target, id)
-	}
-	info, err := t.readInfo()
-	if err != nil {
-		return err
-	}
-	entry, ok := info[j.Target]
-	if !ok {
-		return fmt.Errorf("DSM certificate entry %q recorded by the pending operation is absent from %s", j.Target, filepath.Join(t.archive, "INFO"))
-	}
-	if len(j.Groups) == 0 || len(j.Files) != 4*len(j.Groups) {
-		return fmt.Errorf("invalid DSM deployment journal: %d files for %d groups (expected 4 per group)", len(j.Files), len(j.Groups))
-	}
-	if err := checkAssignments(j, entry); err != nil {
-		return err
-	}
-	guardCount := 1
-	if t.config.UseDefault {
-		guardCount = 2
-		id, err := t.defaultID()
-		if err != nil {
-			return err
-		}
-		if id != j.Target {
-			return fmt.Errorf("DSM default certificate changed during deployment: now %q, recorded %q", id, j.Target)
-		}
-	}
-	if len(j.Guards) != guardCount || j.Guards[0].Path != filepath.Join(t.archive, "INFO") {
-		return errors.New("invalid DSM configuration guards")
-	}
-	if j.Version >= 3 && j.Guards[0].JSONKey != j.Target || j.Version < 3 && j.Guards[0].JSONKey != "" {
-		return errors.New("invalid DSM entry guard")
-	}
-	if guardCount == 2 && j.Guards[1].Path != filepath.Join(t.archive, "DEFAULT") {
-		return errors.New("invalid DSM default guard")
-	}
-	if guardCount == 2 && j.Guards[1].JSONKey != "" {
-		return errors.New("invalid DSM default guard scope")
-	}
-	for groupIndex, group := range j.Groups {
-		name, dir, reload := "archive", filepath.Join(t.archive, j.Target), ""
-		if groupIndex > 0 {
-			s := entry.Services[groupIndex-1]
-			dir, err = t.servicePath(s)
-			if err != nil {
-				return err
-			}
-			name, reload = serviceKey(s), serviceKey(s)
-		}
-		if group.Name != name || group.Reload != reload || len(group.Files) != 4 {
-			return fmt.Errorf("invalid DSM deployment group %d: recorded name %q, reload %q, %d files; expected name %q, reload %q, 4 files", groupIndex, group.Name, group.Reload, len(group.Files), name, reload)
-		}
-		for i, fileName := range []string{"privkey.pem", "cert.pem", "chain.pem", "fullchain.pem"} {
-			index := groupIndex*4 + i
-			if group.Files[i] != index || j.Files[index].Path != filepath.Join(dir, fileName) {
-				return fmt.Errorf("invalid DSM file path for %s: recorded %q, expected %q", name, j.Files[index].Path, filepath.Join(dir, fileName))
-			}
-			if i != 2 && !j.Files[index].After.Exists {
-				return fmt.Errorf("missing DSM certificate material: %s", j.Files[index].Path)
-			}
-			if i == 0 && j.Files[index].After.Mode&0137 != 0 {
-				return fmt.Errorf("unsafe DSM private key permissions: %s has mode %04o (owner execute, group write or execute, and any access by others are refused)", j.Files[index].Path, j.Files[index].After.Mode)
-			}
-		}
-	}
-	return nil
-}
-
-// Upgrade runs only after the legacy whole-file guards have been checked.
-func (t *target) Upgrade(j *state.Journal) error {
-	guard := &j.Guards[0]
-	guard.JSONKey = j.Target
-	before, err := state.ObserveGuard(*guard)
-	if err != nil {
-		return err
-	}
-	guard.Before = before
-	return nil
 }

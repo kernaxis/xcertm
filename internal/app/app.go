@@ -422,6 +422,9 @@ func (a *Service) publish(ctx context.Context, s *store.Store, d store.Deploymen
 	if a.options.After != nil {
 		session.After = func(point string) error { return a.options.After("deploy-" + point) }
 	}
+	if a.options.Progress != nil {
+		session.Progress = func(message string) { a.options.Progress(fmt.Sprintf("destination %q: %s", d.ID, message)) }
+	}
 	var result deploy.Result
 	if force {
 		if a.options.Progress != nil {

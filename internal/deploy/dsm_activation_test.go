@@ -36,17 +36,15 @@ func TestDSMActivationFailuresDoNotBlockOtherServices(t *testing.T) {
 		t.Fatalf("service failures not reported: %+v, %v", r, err)
 	}
 	s.Close()
-	j := journal(t, l.state, "nas")
-	if j.Version != 3 || j.Groups[1].Done || j.Groups[2].Done || !j.Groups[3].Done {
-		t.Fatal("independent service results not checkpointed")
+	recorded := receipt(t, l.state, "nas")
+	if !recorded.Published || len(recorded.Services) != 3 || recorded.Services[0].Activation != "callback-failed" || recorded.Services[1].Activation != "callback-failed" || recorded.Services[2].Activation != "callback-succeeded" {
+		t.Fatalf("independent service results not checkpointed: %+v", recorded.Services)
 	}
-	if len(r.Services) != 3 || !r.Services[0].FilesPublished || r.Services[0].Activation != "callback-failed" || r.Services[2].Activation != "callback-succeeded" {
+	if !strings.Contains(recorded.Services[0].Error, "exit status 9") {
+		t.Fatalf("failure cause not recorded: %q", recorded.Services[0].Error)
+	}
+	if len(r.Services) != 3 || !r.Services[0].FilesPublished || r.Services[0].Activation != "callback-failed" || r.Services[0].Error == "" || r.Services[2].Activation != "callback-succeeded" {
 		t.Fatal("partial service outcomes not returned", r.Services)
-	}
-	for _, group := range j.Groups {
-		if !group.Published {
-			t.Fatal("activation started before all certificate files were published")
-		}
 	}
 	for _, dir := range append(l.dirs(), filepath.Join(l.root, "usr/local/etc/certificate/system/svc3")) {
 		checkPublished(t, dir, g, true)
@@ -66,26 +64,30 @@ func TestDSMActivationFailuresDoNotBlockOtherServices(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
-	r, err = restarted.Recover(context.Background())
-	if err != nil || !r.Completed || r.GenerationID != "g1" {
-		t.Fatalf("failed to resume same generation: %+v, %v", r, err)
+	r, err = restarted.Deploy(context.Background(), "op1", g)
+	if err != nil || !r.Completed || r.GenerationID != "g1" || r.Services[0].Error != "" {
+		t.Fatalf("rerun did not converge: %+v, %v", r, err)
 	}
 	if count(l.calls(t), "svc1") != 2 || count(l.calls(t), "svc2") != 2 || count(l.calls(t), "svc3") != 1 {
-		t.Fatal("recovery repeated completed services", l.calls(t))
+		t.Fatal("rerun repeated a service that had succeeded", l.calls(t))
 	}
 }
 
+// A service is never activated on files xcertm did not publish, and only that
+// service is affected. Cancellation stops every remaining callback.
 func TestDSMStopsOnIntegrityConflictAndCancellation(t *testing.T) {
+	svc3 := func(l dsmLayout) string {
+		return filepath.Join(l.root, "usr/local/etc/certificate/system/svc3/cert.pem")
+	}
 	for _, kind := range []string{"callback-changed-file", "published-file-changed", "cancelled"} {
 		t.Run(kind, func(t *testing.T) {
 			l := threeDSMServices(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if kind == "callback-changed-file" {
-				path := filepath.Join(l.root, "usr/local/etc/certificate/system/svc3/cert.pem")
 				// The test fixture path is passed through an environment-free file
 				// locator beside the fake script, never supplied as shell code.
-				write(t, filepath.Join(l.scriptDir, "target"), []byte(path), 0600)
+				write(t, filepath.Join(l.scriptDir, "target"), []byte(svc3(l)), 0600)
 				write(t, filepath.Join(l.scriptDir, "system"), []byte("#!/bin/sh\necho \"$1\" >> \"${0%/*}/calls\"\nfile=$(cat \"${0%/*}/target\")\nprintf changed > \"$file\"\nexit 1\n"), 0700)
 			}
 			s, err := dsm.Open(l.state, l.config)
@@ -93,70 +95,36 @@ func TestDSMStopsOnIntegrityConflictAndCancellation(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.Close()
-			if kind == "cancelled" {
-				s.After = func(point string) error {
-					if point == "published-system/svc3" {
-						cancel()
-					}
+			s.After = func(point string) error {
+				if point != "published" {
 					return nil
 				}
-			}
-			if kind == "published-file-changed" {
-				s.After = func(point string) error {
-					if point == "published-system/svc3" {
-						path := filepath.Join(l.root, "usr/local/etc/certificate/system/svc3/cert.pem")
-						return os.WriteFile(path, []byte("external change"), 0600)
-					}
-					return nil
+				switch kind {
+				case "cancelled":
+					cancel()
+				case "published-file-changed":
+					return os.WriteFile(svc3(l), []byte("external change"), 0600)
 				}
+				return nil
 			}
-			if _, err := s.Deploy(ctx, "op", generation(t, "g1", false)); err == nil {
+			_, err = s.Deploy(ctx, "op", generation(t, "g1", false))
+			if err == nil {
 				t.Fatal("global failure was masked")
 			}
-			want := 0
-			if kind == "callback-changed-file" {
-				want = 1
+			calls := l.calls(t)
+			if count(calls, "svc3") != 0 {
+				t.Fatal("a service was activated on changed files", calls)
 			}
-			if len(l.calls(t)) != want {
-				t.Fatal("callbacks continued after an integrity failure/cancellation", l.calls(t))
+			switch kind {
+			case "cancelled":
+				if !errors.Is(err, context.Canceled) || len(calls) != 0 {
+					t.Fatal("callbacks continued after cancellation", calls)
+				}
+			default:
+				if !strings.Contains(err.Error(), svc3(l)) || !strings.Contains(err.Error(), "activation stopped") {
+					t.Fatalf("integrity failure does not name the file: %v", err)
+				}
 			}
 		})
-	}
-}
-
-func TestDSMLegacyPendingJournalKeepsCompletedServices(t *testing.T) {
-	l := threeDSMServices(t)
-	s, err := dsm.Open(l.state, l.config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.After = func(point string) error {
-		if point == "group-system/svc1" {
-			return errors.New("interrupted")
-		}
-		return nil
-	}
-	if _, err := s.Deploy(context.Background(), "op", generation(t, "g1", false)); err == nil {
-		t.Fatal("interruption not reached")
-	}
-	s.Close()
-	j := journal(t, l.state, "nas")
-	j.Version = 1
-	for i := range j.Groups {
-		j.Groups[i].Published = false
-		j.Groups[i].Activation = ""
-	}
-	writeLegacyJournal(t, l, j, 1)
-	write(t, filepath.Join(l.scriptDir, "fail-svc2"), nil, 0600)
-	restarted, err := dsm.Open(l.state, l.config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer restarted.Close()
-	if _, err := restarted.Recover(context.Background()); err == nil {
-		t.Fatal("failed legacy activation was masked")
-	}
-	if count(l.calls(t), "svc1") != 1 || count(l.calls(t), "svc3") != 1 || !journal(t, l.state, "nas").Groups[3].Done {
-		t.Fatal("legacy recovery repeated or blocked independent services")
 	}
 }

@@ -21,7 +21,11 @@ import (
 
 func printServiceResults(out io.Writer, services []deploy.ServiceResult) error {
 	for _, service := range services {
-		if _, err := fmt.Fprintf(out, "    %s: files_published=%t, activation=%s\n", service.Name, service.FilesPublished, service.Activation); err != nil {
+		line := fmt.Sprintf("    %s: files_published=%t, activation=%s", service.Name, service.FilesPublished, service.Activation)
+		if service.Error != "" {
+			line += " (" + service.Error + ")"
+		}
+		if _, err := fmt.Fprintln(out, line); err != nil {
 			return err
 		}
 	}

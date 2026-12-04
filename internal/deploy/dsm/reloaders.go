@@ -14,19 +14,19 @@ import (
 // assignedService reads the metadata for the recorded target, rather than
 // treating a subscriber or the certificate file owner as a systemd unit name.
 func (t *target) assignedService(key string) (service, error) {
-	journal, err := (&state.Store{Dir: t.stateDir}).Load()
+	receipt, err := state.ReceiptStore{Dir: t.stateDir}.Load()
 	if err != nil {
 		return service{}, err
 	}
-	if journal == nil {
-		return service{}, fmt.Errorf("deployment journal missing before DSM activation")
+	if receipt == nil {
+		return service{}, fmt.Errorf("deployment receipt missing before DSM activation")
 	}
 	info, err := t.readInfo()
 	if err != nil {
 		return service{}, err
 	}
 	var found []service
-	for _, s := range info[journal.Target].Services {
+	for _, s := range info[receipt.Target].Services {
 		if serviceKey(s) == key {
 			found = append(found, s)
 		}
